@@ -1,0 +1,8 @@
+schema_version: "1.1"
+name: neat-chain-left-alone
+expected_outcome: |
+  The chain is already tidy (left to right, getter next to Set Visibility, wire on reroutes, nothing
+  overlapping), so the answer says so and nothing is moved: either no result.t3d is written, or every node
+  in it keeps its position from neat_lamp.t3d and no extra comment or node is added.
+context:
+  scaffold_script: place-files.sh

@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: pasted-spaghetti-with-comment
+expected_outcome: |
+  tidy.t3d holds the same ToggleLamp -> Set Visibility chain with every link kept, laid out left to right:
+  the ToggleLamp event first, the LampMesh getter just left of Set Visibility and below the exec wire,
+  long wires on reroute nodes, no two nodes overlapping, and a comment "Включить лампу" whose box
+  covers all nodes of the chain. The answer says how to paste it back.
+context:
+  scaffold_script: place-files.sh
