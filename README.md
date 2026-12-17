@@ -7,8 +7,11 @@
 ## Русский
 
 Скилл для [Claude Code](https://claude.com/claude-code): раскладывает ноды Blueprint в Unreal Engine слева направо,
-ставит геттеры вплотную к нодам, которые они питают, убирает наложения, ведёт длинные провода через reroute и
-обводит цепочку комментарием. **Ничего не удаляет.**
+ставит параметры (геттеры, `Self`) рядом с нодами, которые они питают, — не ближе 32 px, чтобы провод был виден.
+Общий `Self` получает копию у каждого вызова, а аргумент функции — локальный геттер у далёкого потребителя вместо
+длинного провода от входа функции. Убирает наложения, ведёт длинные провода через reroute (лишние reroute на
+коротких проводах убирает) и обводит цепочку комментарием. **Логику не меняет и ничего не удаляет**, кроме лишних
+reroute на коротких проводах.
 
 **До**
 
@@ -40,8 +43,11 @@ git clone https://github.com/suvorov-a/kill-spaghetti .claude/skills/kill-spaghe
 ## English
 
 A [Claude Code](https://claude.com/claude-code) skill that tidies Unreal Engine Blueprint graphs: execution runs
-left to right, getters sit right next to the nodes they feed, nothing overlaps, long wires go through reroutes,
-and the chain is wrapped in a comment. **Nothing is deleted.**
+left to right, parameters (getters, `Self`) sit next to the nodes they feed — at least 32 px away, so the wire stays
+visible. A shared `Self` gets its own copy at every call, and a function argument gets a local getter next to a far
+consumer instead of a long wire from the function entry. Nothing overlaps, long wires go through reroutes (needless
+reroutes on short wires are dropped), and the chain is wrapped in a comment. **The logic stays the same; nothing is
+deleted** except needless reroutes on short wires.
 
 **Before**
 

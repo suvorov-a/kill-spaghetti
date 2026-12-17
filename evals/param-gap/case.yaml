@@ -1,0 +1,10 @@
+schema_version: "1.1"
+name: param-gap
+expected_outcome: |
+  tidy.t3d holds the ShowStatus -> Print String "one" -> "two" -> "three" chain. The Self nodes (touching the pin
+  of "one", 16 px from "two", 8 px from "three") and the StatusText getter (16 px from "three") each stand at least
+  32 px left of the call they feed (the pill's right edge to the call's left edge; a Self pill is 128 px wide) - so the
+  wire between them is visible and the pill does not touch the pin. Every wire stays, nothing overlaps. The answer says
+  that the parameters were moved away from their calls and why.
+context:
+  scaffold_script: place-files.sh

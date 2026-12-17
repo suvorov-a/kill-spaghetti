@@ -1,0 +1,10 @@
+schema_version: "1.1"
+name: short-wire-direct
+expected_outcome: |
+  tidy.t3d holds the RunTwice -> Print String "start" -> "one" -> "two" chain. The two Self nodes that stand a short
+  way left of "one" and "two" (1 and 2 old reroute nodes on their wires, nothing in the way) are wired straight to
+  WorldContextObject: the 3 reroutes of those wires are deleted. The loop wire from "two".then back to "start".execute
+  keeps both of its reroutes, placed above the chain. Every logical wire stays, nothing overlaps. The answer says why
+  those reroutes were removed and how to paste the result.
+context:
+  scaffold_script: place-files.sh

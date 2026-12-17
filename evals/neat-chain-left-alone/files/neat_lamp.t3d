@@ -35,7 +35,7 @@ Begin Object Class=/Script/BlueprintGraph.K2Node_Knot Name="K2Node_Knot_1" Expor
 End Object
 Begin Object Class=/Script/BlueprintGraph.K2Node_VariableGet Name="K2Node_VariableGet_0" ExportPath="/Script/BlueprintGraph.K2Node_VariableGet'/Game/Examples/BP_Example.BP_Example:EventGraph.K2Node_VariableGet_0'"
    VariableReference=(MemberName="LampMesh",bSelfContext=True)
-   NodePosX=2096
+   NodePosX=2080
    NodePosY=640
    NodeGuid=27B2572AC9F647CAAF2BFC46176A188A
    CustomProperties Pin (PinId=B475E46FA56C4755B6778A781BD37EA2,PinName="LampMesh",Direction="EGPD_Output",PinType.PinCategory="object",PinType.PinSubCategory="",PinType.PinSubCategoryObject="/Script/CoreUObject.Class'/Script/Engine.StaticMeshComponent'",PinType.PinSubCategoryMemberReference=(),PinType.PinValueType=(),PinType.ContainerType=None,PinType.bIsReference=False,PinType.bIsConst=False,PinType.bIsWeakPointer=False,PinType.bIsUObjectWrapper=False,PinType.bSerializeAsSinglePrecisionFloat=False,LinkedTo=(K2Node_CallFunction_0 33605732A57E4C6C9DBAEA738448A6BA,),PersistentGuid=00000000000000000000000000000000,bHidden=False,bNotConnectable=False,bDefaultValueIsReadOnly=False,bDefaultValueIsIgnored=False,bAdvancedView=False,bOrphanedPin=False,)

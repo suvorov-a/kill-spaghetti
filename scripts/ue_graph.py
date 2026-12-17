@@ -13,8 +13,14 @@ STAGE="export"          read-only. Writes Saved/kill-spaghetti/<BP>/<GRAPH>.t3d 
 STAGE="apply"           PLAN=<path to plan.json from bp_layout.py --plan>. Refuses to run during PIE, refuses
                         a stale plan (a node is no longer where the plan saw it) unless FORCE=True, backs up
                         the current positions, moves the nodes with BlueprintService.set_node_position,
-                        creates the getter copies (plan["copies"]: add_get_variable_node, the far consumers
-                        rewired to the copy) and the new reroutes (plan["knots"]: K2Node_Knot nodes, the wire
+                        connects the short wires directly and deletes their reroutes (plan["unknots"]: the
+                        wire src -> k1 -> .. -> dst becomes src -> dst; verified before the reroutes go, a wire
+                        that does not plug directly keeps its reroutes), then
+                        creates the copies of shared Self-Reference nodes / self getters (plan["copies"]:
+                        create_node_by_key "NODE K2Node_Self" or add_get_variable_node, every call but the first
+                        rewired to its own copy; a far argument of a function gets a getter of that argument
+                        next to its consumer - a blank K2Node_VariableGet + configure_node VariableReference)
+                        and the new reroutes (plan["knots"]: K2Node_Knot nodes, the wire
                         rewired through them), creates the new comments (create_node_by_key) and resizes /
                         renames / recolours / moves the existing ones in place (configure_node), verifies,
                         saves the Blueprint (SAVE=False to skip). A copy or reroute that does not wire up is
@@ -23,8 +29,9 @@ STAGE="place_comments"  fallback only (a VibeUE without configure_node / comment
                         After the user pasted plan["comments_t3d"] (Ctrl+V): finds the new comment nodes by
                         text, moves them to the planned rectangle, deletes the comments they replace, saves.
 STAGE="restore"         BACKUP=<backup json written by apply>. Deletes the reroutes and getter copies apply
-                        created and plugs the wires back as they were, moves the nodes back, gives the comments
-                        their old rectangle / text / colour, deletes the comments apply created, saves.
+                        created and plugs the wires back as they were, recreates the reroutes apply deleted on
+                        short wires (at their old places, with NEW GUIDs), moves the nodes back, gives the
+                        comments their old rectangle / text / colour, deletes the comments apply created, saves.
 
 set_node_position / configure_node have no undo transaction: Ctrl+Z in the editor does NOT revert them.
 Use STAGE="restore".
@@ -136,8 +143,11 @@ def _drop_ghosts(t3d, live_ids):
     """The T3D exporter writes every object whose outer is the graph, also nodes that were deleted but are still
     in memory (the undo history holds them). BlueprintService lists only the graph's real nodes: drop the node
     blocks (declaration and definition) whose NodeGuid it does not know. Returns the dropped titles."""
-    with open(t3d, encoding="utf-16", newline="") as f:
-        lines = f.read().splitlines(True)
+    # the exporter writes UTF-16 with a BOM when the graph has non-ASCII text and plain ASCII otherwise
+    with open(t3d, "rb") as f:
+        raw = f.read()
+    enc = "utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8"
+    lines = raw.decode(enc).splitlines(True)
     guid_of, depth, cur = {}, 0, None
     for ln in lines:
         s = ln.strip()
@@ -169,7 +179,7 @@ def _drop_ghosts(t3d, live_ids):
             if depth == 2:
                 skipping = False
             depth -= 1
-    with open(t3d, "w", encoding="utf-16", newline="") as f:
+    with open(t3d, "w", encoding=enc, newline="") as f:
         f.write("".join(out))
     return sorted(ghosts)
 
@@ -252,8 +262,10 @@ def stage_apply():
     if gone:
         raise RuntimeError("comment(s) from the plan no longer exist: %s - export again" % gone)
     copies = plan.get("copies", [])
+    unknots = plan.get("unknots", [])
     need = {w[s] for w in plan.get("knots", []) for s in ("src", "dst")} | {c["of"] for c in copies} \
-        | {t["dst"] for c in copies for t in c["targets"]}
+        | {t["dst"] for c in copies for t in c["targets"]} \
+        | {u[s] for u in unknots for s in ("src", "dst")} | {k["id"] for u in unknots for k in u["knots"]}
     lost = sorted(need - {c["guid"] for c in copies} - set(cur))
     if lost:
         raise RuntimeError("%d node(s) the plan rewires no longer exist (e.g. %s) - export again" % (len(lost), lost[0]))
@@ -280,6 +292,9 @@ def stage_apply():
     if failed:
         _say("failed:", failed[:10])
     idmap = {}
+    if unknots:                      # before the copies: a copy takes over the pin the direct wire has just been plugged to
+        _apply_unknots(bp, graph, unknots, bak, cur)
+        _write_json(backup, bak)
     if plan.get("copies"):
         _apply_copies(bp, graph, plan["copies"], bak, idmap)
         _write_json(backup, bak)
@@ -325,17 +340,123 @@ def _out_pin(bp, graph, nid, fallback):
     return fallback
 
 
+def _kp(name, knot_pin):
+    """A reroute's pins are None in a chain; a real pin may have an EMPTY name (the exec input of Flip Flop),
+    which is not "no pin" - keep it as it is."""
+    return knot_pin if name is None else name
+
+
+def _apply_unknots(bp, graph, unknots, bak, cur):
+    """Reroutes on short wires (bp_layout.py try_drop): nothing is in the way of the wire and it runs forward, so
+    src.spin -> k1 -> ... -> kn -> dst.dpin becomes src.spin -> dst.dpin and the reroutes are deleted. The wire is
+    first checked to really run through the planned reroutes (otherwise it is left alone), then plugged directly
+    (an exec wire is unplugged at its source, a data wire at its target; the other wires of a multi-wire pin, the
+    plan's "keep", are plugged back), and only after the direct link is verified the reroutes are deleted. A wire
+    that does not plug directly gets its reroute chain back. The old reroute positions are kept in the backup:
+    STAGE="restore" recreates them (with new GUIDs)."""
+    bak.setdefault("unknots", [])
+    done, problems = 0, []
+    recs = []
+    for w in unknots:
+        src, dst, spin, dpin, exe = w["src"], w["dst"], w["spin"], w["dpin"], w["cat"] == "exec"
+        ids = [k["id"] for k in w["knots"]]
+        title = "%s -> %s" % (w["src_title"], w["dst_title"])
+        chain = [(src, spin)] + [(k, None) for k in ids] + [(dst, dpin)]
+        steps = [((a, _kp(ap, "OutputPin")), (b, _kp(bpn, "InputPin"))) for (a, ap), (b, bpn) in zip(chain, chain[1:])]
+        if not all(_linked(_links(bp, graph), a, ap, b, bpn) for (a, ap), (b, bpn) in steps):
+            problems.append("%s: the wire does not run through the planned reroutes, left alone" % title)
+            continue
+        keep = [(k["src"], k["spin"]) for k in w.get("keep", ())]
+        if exe:
+            BS.disconnect_pin(bp, graph, src, spin)
+        else:
+            BS.disconnect_pin(bp, graph, dst, dpin)
+        BS.connect_nodes(bp, graph, src, spin, dst, dpin)
+        for s, sp in keep:
+            BS.connect_nodes(bp, graph, s, sp, dst, dpin)
+        links = _links(bp, graph)
+        if not _linked(links, src, spin, dst, dpin):
+            problems.append("%s: direct wire did not plug, reroutes kept" % title)
+            for (a, ap), (b, bpn) in steps:
+                BS.connect_nodes(bp, graph, a, ap, b, bpn)
+            for s, sp in keep:
+                BS.connect_nodes(bp, graph, s, sp, dst, dpin)
+            continue
+        for s, sp in keep:                           # another wire of the same pin that did not come back
+            if not _linked(links, s, sp, dst, dpin):
+                problems.append("%s: other wire of %s.%s was lost" % (title, w["dst_title"], dpin))
+        kept_pos = [dict(id=k["id"], x=cur[k["id"]][0] if k["id"] in cur else k["x"],
+                         y=cur[k["id"]][1] if k["id"] in cur else k["y"]) for k in w["knots"]]
+        gone = [BS.delete_node(bp, graph, kid) for kid in ids]
+        if not all(gone):
+            problems.append("%s: %d reroute(s) could not be deleted" % (title, gone.count(False)))
+        rec = {"src": src, "spin": spin, "dst": dst, "dpin": dpin, "cat": w["cat"], "title": title,
+               "src_title": w["src_title"], "dst_title": w["dst_title"], "keep": w.get("keep", []),
+               "knots": kept_pos, "removed": all(gone)}
+        bak["unknots"].append(rec)
+        recs.append(rec)
+        done += 1
+    after, links = _positions(bp, graph), _links(bp, graph)
+    left = [r["title"] for r in recs if any(k["id"] in after for k in r["knots"])]
+    broken = [r["title"] for r in recs if not _linked(links, r["src"], r["spin"], r["dst"], r["dpin"])]
+    _say("short wires: %d/%d connected directly, %d reroute(s) deleted"
+         % (done, len(unknots), sum(len(r["knots"]) for r in recs if r["removed"])))
+    if left:
+        problems.append("reroutes still in the graph after delete: %s" % left)
+    if broken:
+        problems.append("direct wire gone after the reroutes were deleted: %s" % broken)
+    if problems:
+        _say("short wire problems:", problems)
+
+
+def _quote(s):
+    return str(s).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _create_param_getter(bp, graph, c):
+    """A getter of a function ARGUMENT (plan copy with "param": the entry node's pin is the original). add_get_variable_node
+    only knows member variables of the Blueprint, so a blank K2Node_VariableGet is created and its VariableReference
+    is set to (MemberScope="<function>",MemberName="<argument>") - what the editor writes for an argument getter
+    (no MemberGuid, no bSelfContext); configure_node reconstructs the node, which makes its output pin. Returns the
+    node id, or "" (the node is deleted again) when the output pin did not appear."""
+    nid = str(BS.create_node_by_key(bp, graph, "NODE K2Node_VariableGet", float(c["x"]), float(c["y"])) or "")
+    if not nid:
+        return ""
+    ref = '(MemberScope="%s",MemberName="%s")' % (_quote(c["param"]["scope"]), _quote(c["param"]["name"]))
+    ok = False
+    try:
+        ok = bool(BS.configure_node(bp, graph, nid, "VariableReference", ref))
+        ok = ok and any((not p.is_input) and str(p.pin_name) == c["pin"] for p in BS.get_node_pins(bp, graph, nid))
+    except Exception:  # noqa: BLE001
+        ok = False
+    if not ok:
+        BS.delete_node(bp, graph, nid)
+        return ""
+    return nid
+
+
 def _apply_copies(bp, graph, copies, bak, idmap):
-    """Getter copies: a shared self getter gets one copy per far consumer group (bp_layout.py
-    split_shared_getters). Each copy is a new getter of the same variable at its planned place; its targets are
-    unplugged from the original and plugged into the copy. A copy that does not wire up is deleted and the
-    targets go back to the original."""
+    """Copies of shared sources: a Self-Reference or a self getter that feeds several calls gets one copy per call
+    (bp_layout.py split_shared_getters). Each copy is a new Self-Reference node (create_node_by_key
+    "NODE K2Node_Self") or a new getter of the same variable at its planned place; its targets (the consumer pins,
+    or the input of the first old reroute of the wire) are unplugged from the original and plugged into the copy.
+    A copy of a function argument ("param" in the plan, split_param_getters) is a getter of that argument
+    (_create_param_getter); its original is the entry node's argument pin. A copy that does not wire up is deleted
+    and the targets go back to the original."""
     bak.setdefault("copies", [])
     made, problems = 0, []
     for c in copies:
-        nid = str(BS.add_get_variable_node(bp, graph, c["var"], float(c["x"]), float(c["y"])) or "")
+        if c.get("param"):
+            nid = _create_param_getter(bp, graph, c)
+        elif c.get("cls") == "K2Node_Self":
+            nid = str(BS.create_node_by_key(bp, graph, "NODE K2Node_Self", float(c["x"]), float(c["y"])) or "")
+        else:
+            nid = str(BS.add_get_variable_node(bp, graph, c["var"], float(c["x"]), float(c["y"])) or "")
         if not nid:
-            problems.append("%s: add_get_variable_node failed" % c["title"])
+            problems.append("%s: could not create the copy%s" % (
+                c["title"], " (an argument getter; the wire to %s stays as the layout left it - run STAGE=\"restore\" "
+                            "with the backup, or re-run the layout with --no-copies)"
+                % ", ".join(t["dst_title"] for t in c["targets"]) if c.get("param") else ""))
             continue
         BS.set_node_position(bp, graph, nid, float(c["x"]), float(c["y"]))
         pin = _out_pin(bp, graph, nid, c["pin"])
@@ -365,9 +486,15 @@ def _apply_copies(bp, graph, copies, bak, idmap):
                 BS.connect_nodes(bp, graph, c["of"], c["pin"], t["dst"], t["dpin"])
             bak["copies"].remove(rec)
             continue
+        for t in c["targets"]:      # an old reroute that was unplugged may have turned into a wildcard: reconstruct it
+            try:
+                if any("wildcard" in str(p.pin_type).lower() for p in BS.get_node_pins(bp, graph, t["dst"])):
+                    BS.refresh_node(bp, graph, t["dst"], False)
+            except Exception:  # noqa: BLE001
+                pass
         idmap[c["guid"]] = nid
         made += 1
-    _say("getter copies: created %d/%d" % (made, len(copies)))
+    _say("copies of Self / getters / argument getters: created %d/%d" % (made, len(copies)))
     if problems:
         _say("copy problems:", problems)
 
@@ -547,8 +674,17 @@ def stage_restore():
         for t in c["targets"]:
             BS.connect_nodes(bp, graph, c["of"], c["pin"], t["dst"], t["dpin"])
         unc += 1
-    if unk or unc:
-        _say("reroutes undone on %d wire(s), getter copies removed: %d" % (unk, unc))
+    # the reroutes of short wires apply deleted come back last (the wire is direct again once the copies are gone);
+    # they are new nodes at the old places - the GUIDs of the old ones are gone for good
+    ukn = [{"src": r["src"], "spin": r["spin"], "dst": r["dst"], "dpin": r["dpin"], "cat": r["cat"],
+            "src_title": r["src_title"], "dst_title": r["dst_title"], "keep": r.get("keep", []),
+            "knots": [{"x": k["x"], "y": k["y"]} for k in r["knots"]]}
+           for r in reversed(b.get("unknots", [])) if r.get("removed")]
+    if ukn:
+        _apply_knots(bp, graph, ukn, {}, {})
+    if unk or unc or ukn:
+        _say("reroutes undone on %d wire(s), getter copies removed: %d, reroutes of short wires recreated on %d wire(s)"
+             % (unk, unc, len(ukn)))
     ok = sum(1 for n in b["nodes"] if BS.set_node_position(bp, graph, n["id"], float(n["x"]), float(n["y"])))
     _say("restored %d/%d node position(s) from %s" % (ok, len(b["nodes"]), BACKUP))
     cur = _positions(bp, graph)

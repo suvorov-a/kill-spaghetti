@@ -1,0 +1,9 @@
+schema_version: "1.1"
+name: shared-self-copy
+expected_outcome: |
+  tidy.t3d holds the RunTwice -> Print String x3 chain with every wire kept. The single Self node that fed all three
+  Print String calls is split: the first call keeps the original Self, each of the other two gets its own copy
+  (a new K2Node_Self) standing right next to it, so no Self wire runs along the chain through other nodes. The
+  chain reads left to right, nothing overlaps. The answer says why the copies appeared and how to paste the result.
+context:
+  scaffold_script: place-files.sh

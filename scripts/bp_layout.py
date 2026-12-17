@@ -26,6 +26,9 @@ from __future__ import annotations
 
 import argparse
 import colorsys
+import contextlib
+import copy
+import io
 import json
 import math
 import os
@@ -63,23 +66,34 @@ PIN_SIDE = 28         # pad + pin icon + gap on one side of a row
 GUTTER = 24           # gap between the input and the output column
 COMPACT_ROW = 27
 PILL_H = 36           # getter pill height, its pins sit on the middle line
-PILL_MIN_W = 128      # narrowest getter pill
+PILL_MIN_W = 128      # narrowest getter pill; a Self-Reference pill is exactly this wide (measured 128 in the editor)
+PILL_PAD = 24         # getter pill: name width = PILL_PAD + CH_VAR * chars (measured 161 px for 17 chars, 165 for 18)
 KNOT_W, KNOT_H = 32, 16
 
 # Spacing rules (multiples of the grid where it matters)
 GAP_EXEC = 96         # exec node -> next exec node (or its provider block)
-GAP_DATA = 16         # provider right edge -> the left edge of the node it feeds (the getter sits right at the pin)
+GAP_DATA = 32         # N: provider right edge -> the left edge of the node it feeds is never less than this. Measured on
+                      # a hand-tuned Self -> call pair: 29-30 px between the boxes (74 px between the pin centres: the
+                      # pill's pin sits 25 px inside its edge, the call's 19 px), rounded up to two grid cells.
+                      # 16 px left a Self that touched the call's pin; param_close warns below this
 GAP_V = 24            # vertical gap between stacked nodes
 GAP_ROW = 112         # between exec rows / separate roots
 EXEC_CLEAR = 12       # providers keep this far below the exec wire
 KNOT_LEAD = 32        # first reroute knot this far right of the source node
 KNOT_TAIL = 80        # last reroute knot left edge this far left of the target node
+KNOT_INLINE = 16      # old reroutes of a short Self / getter wire stand in a row on the pin line, this far apart
+SHORT_WIRE = 480      # a forward wire whose pins are at most this far apart (x) goes direct: its old pass-through
+                      # reroutes are deleted when nothing stands in the way (rule 5b)
+MIN_DIRECT_DX = 16    # ... and the target pin is at least this far right of the source pin (a back wire needs reroutes)
+DIRECT_DY = 320       # a short data wire may drop / rise this much; an exec wire only GRID (it would be an elbow)
 PIN_CENTER = 16       # the pin icon's centre sits this far inside the node's edge (the wire starts there)
 LOOP_LANE_GAP = 32    # loop-back wire: its reroutes stand this far above (below) the highest (lowest) node they pass
 LANE_GAP = 20         # lane centre below the lowest blocker
 LANE_PAD = 16         # runs on one level keep this far apart (each run is padded by it on both sides)
 LANE_REUSE = 40       # a free level this close to a new lane candidate is taken instead (one level, no staircase)
 LANE_REACH = 640      # a reroute lane stays within this many px above / below the wire's ends
+MAX_GAP = 480         # linked nodes are not a kilometre apart: at most this much empty space before an exec node
+                      # (from its nearest predecessor) and between a loose reroute and the node it still links to
 WIRE_MARGIN = 6       # a wire closer than this to a node box counts as crossing it
 COMMENT_PAD = (32, 64, 32, 32)   # left, top (title bar), right, bottom
 PACK_GAP = 48         # between packed blocks (comment boxes, or chains with a comment-sized margin)
@@ -778,13 +792,14 @@ def measure(n):
         if n.cls == "K2Node_VariableGet":
             # a pill: name in the middle, pins on its middle line; a Target pin (member of another object) widens it
             target = any(not p.out for p in vis)
-            n.w = int(max(PILL_MIN_W, 16 + CH_VAR * len(name_to_display(n.title) or n.title)) + (80 if target else 0))
+            n.w = int(max(PILL_MIN_W, PILL_PAD + CH_VAR * len(name_to_display(n.title) or n.title))
+                      + (80 if target else 0))
             n.h = PILL_H
             for p in vis:
                 n.pin_y[p.key] = PILL_H // 2
             return
         if n.cls == "K2Node_Self":
-            n.w, n.h = 80, PILL_H
+            n.w, n.h = PILL_MIN_W, PILL_H      # it was 80: the pill overlapped the pin of the call it was flush to
             for p in vis:
                 n.pin_y[p.key] = PILL_H // 2
             return
@@ -1203,6 +1218,8 @@ class Layout:
         self.order = []
         self.new_knots = []           # dicts: key, edge, pin type source
         self.edge_rewrites = []       # (edge, [knot keys]) for T3D relinking
+        self.dropped = []             # wires that lost their old reroutes (drop_chain): the writers / the plan read it
+        self.knot_use = knot_use(g)
         self.routed = set()
         self.notes = []
         self.lanes = []               # (x0, x1, y)
@@ -1228,8 +1245,13 @@ class Layout:
         for e in g.logical:
             if e.src in self.scope or e.dst in self.scope:
                 live.update(e.knots)
+        loose = dangling_knots(g)
+        self.dangling = []            # loose ends of a wire: placed next to what they link to (place_dangling)
         for k in sorted(kk for kk in self.scope if g.nodes[kk].kind == "knot" and kk not in live):
             self.scope.discard(k)
+            if k in loose:
+                self.dangling.append(k)
+                continue
             on_any = any(k in e.knots for e in g.logical)
             self.notes.append(("info", "stray_knot", "reroute node at %d,%d %s - left in place%s"
                                % (g.nodes[k].x, g.nodes[k].y,
@@ -1386,7 +1408,59 @@ class Layout:
         self.resolve_overlaps()
         if self.o.anchor == "bbox":
             self.anchor_bbox()
+        self.place_dangling()
         return self.pos
+
+    def place_dangling(self):
+        """A reroute whose wire lost one end (the node there was deleted) lies on no wire of the logic, so routing
+        never moves it: it would stay a screen away from the knot or node it still links to. It stands next to
+        that neighbour instead, on the pin's height - left of an input it feeds, right of an output that feeds
+        it - where the user sees the loose end and can delete it. A run of such knots is placed from the end that
+        still touches the logic. The knot is not deleted (the iron rule)."""
+        g = self.g
+        todo = set(self.dangling)
+        obst = [k for k, n in g.nodes.items() if n.kind in ("exec", "pure", "knot")]
+        progress = True
+        while todo and progress:
+            progress = False
+            for k in sorted(todo):
+                n = self.n(k)
+                links = [(p.out, ok, op) for p in n.pins for (ok, op) in p.links if ok in g.nodes]
+                anchor = next(((out, ok, op) for (out, ok, op) in links if ok not in todo), None)
+                if anchor is None:
+                    continue
+                out, ok, op = anchor
+                px, py = self.view.pin_abs(ok, op)
+                sign = -1 if out else 1          # its output feeds their input: it stands left of them
+                x0 = px - GAP_EXEC - KNOT_W if out else px + GAP_EXEC
+                y0 = py - KNOT_H / 2.0
+                spot = None
+                for dy in (0, -(KNOT_H + GAP_V), KNOT_H + GAP_V, -2 * (KNOT_H + GAP_V), 2 * (KNOT_H + GAP_V)):
+                    for step in range(24):
+                        x, y = self.gx(x0 + sign * step * 2 * GRID), self.gx(y0 + dy)
+                        box = (x, y, x + KNOT_W, y + KNOT_H)
+                        if not any(o != k and boxes_overlap(box, self.view.box(o), GAP_V) for o in obst):
+                            spot = (x, y)
+                            break
+                    if spot:
+                        break
+                todo.discard(k)
+                progress = True
+                if spot is None:
+                    self.notes.append(("info", "stray_knot", "reroute node at %d,%d is a loose end of a wire to %s "
+                                       "and found no free place next to it - left in place, delete it"
+                                       % (n.x, n.y, self.n(ok).label()), [k]))
+                    continue
+                self.pos[k] = spot
+                self.order.append(k)
+                self.scope.add(k)
+                self.notes.append(("info", "loose_knot", "reroute node at %d,%d is a loose end of a wire (its other "
+                                   "end was deleted, nothing flows through it): moved next to %s at %d,%d - delete "
+                                   "it if the wire is not needed" % (n.x, n.y, self.n(ok).label(), spot[0], spot[1]),
+                                   [k]))
+        for k in sorted(todo):
+            self.notes.append(("info", "stray_knot", "reroute node at %d,%d links only to other loose reroutes - "
+                               "left in place, delete it" % (self.n(k).x, self.n(k).y), [k]))
 
     def place_chain(self, root):
         rn = self.n(root)
@@ -1676,7 +1750,11 @@ class Layout:
         def visit(consumer, d, guard):
             if guard > 200:
                 return
-            for cp in self.n(consumer).visible_pins():
+            cn = self.n(consumer)
+            # a hidden pin with a wire in it (the WorldContextObject of a call fed by Self-Reference) is an input too:
+            # its provider stands next to the call like any other, not wherever the layout leaves it last
+            pins = cn.visible_pins() + [p for p in cn.pins if p.hidden and p.links and not p.out]
+            for cp in pins:
                 if cp.out:
                     continue
                 for e in self.data_in.get(consumer, []):
@@ -1698,6 +1776,91 @@ class Layout:
         visit(n, 1, 0)
         return depth, order
 
+    def inline_knots(self, e):
+        """The old reroutes of the wire e that stand in a row on its pin line (see route_inline_knots), else []:
+        a Self-Reference / self getter sits flush to its call, and the reroutes the wire already carries
+        (it was a long one before the copy) stay on it, none of them shared with another wire."""
+        if not e.knots or not copyable_source(self.n(e.src)) or self.droppable(e):
+            return []                       # (a droppable chain is deleted when the wire is clear - see try_drop)
+        if any(self.knot_use.get(kk, 0) != 1 for kk in e.knots):
+            return []
+        return list(e.knots)
+
+    def droppable(self, e):
+        """The old reroutes of e that rule 5b may delete: plain pass-throughs of this one wire (direct_chain), all
+        of them and both ends of the wire in the scope - nothing of a clean chain or outside the scope is rewired.
+        --keep-knots switches the rule off."""
+        if not e.knots or not getattr(self.o, "drop_knots", True):
+            return []
+        if e.src not in self.scope or e.dst not in self.scope:
+            return []
+        ks = direct_chain(self.g, e, self.knot_use)
+        return ks if all(k in self.scope for k in ks) else []
+
+    def try_drop(self, e, obst):
+        """Rule 5b: a short forward wire with nothing in its way needs no reroute nodes - the old pass-through
+        reroutes on it are deleted and the wire goes straight from the output to the input. Loop-backs (Do Once,
+        the Break of a ForEach loop with Break: the target stands left of the source) keep theirs."""
+        ks = self.droppable(e)
+        if not ks:
+            return False
+        loop = e.cat == "exec" and e.src in self.reach(e.dst)
+        if not short_direct(self.view, e, obst, loop):
+            return False
+        self.drop_chain(e, ks)
+        return True
+
+    def drop_chain(self, e, ks):
+        """Take the reroutes ks (the whole chain of the wire e) out of the graph: the output pin links straight to
+        the input pin. The in-memory graph is edited like the editor will be (pins, raw edges, nodes), so every
+        later step sees the direct wire; self.dropped keeps what the T3D writer / the plan need."""
+        g = self.g
+        sn, dn = g.nodes[e.src], g.nodes[e.dst]
+        sp, dp = sn.pin(e.spin), dn.pin(e.dpin)
+        first, last = g.nodes[ks[0]], g.nodes[ks[-1]]
+        fin = next(p for p in first.pins if not p.out)
+        lout = next(p for p in last.pins if p.out)
+        rec = {"edge": e, "src": e.src, "spin": e.spin, "dst": e.dst, "dpin": e.dpin, "knots": list(ks),
+               "first": (first.key, fin.key), "last": (last.key, lout.key),
+               "xy": {k: (g.nodes[k].x, g.nodes[k].y) for k in ks}, "nodes": {k: g.nodes[k] for k in ks}}
+        sp.links = swap_link(sp.links, rec["first"], (dn.key, dp.key))
+        dp.links = swap_link(dp.links, rec["last"], (sn.key, sp.key))
+        kset = set(ks)
+        g.raw = [r for r in g.raw if r.src not in kset and r.dst not in kset]
+        g.raw.append(Edge(("drop", e.id), e.src, e.spin, e.dst, e.dpin, e.cat))
+        for k in ks:
+            g.nodes.pop(k, None)
+            self.scope.discard(k)
+            self.pos.pop(k, None)
+            self.knot_use.pop(k, None)
+        self.order = [k for k in self.order if k not in kset]
+        e.knots = []
+        self.dropped.append(rec)
+        self.notes.append(("info", "reroute_dropped",
+                           "wire %s.%s -> %s.%s is short and clear: %d reroute node(s) deleted, connected directly"
+                           % (sn.label(), self.pin_name(e.src, e.spin), dn.label(), self.pin_name(e.dst, e.dpin),
+                              len(ks)), [e.src, e.dst]))
+
+    def inline_knot_room(self, s, inblock):
+        """Room (px) between the shared source s and the node it feeds in this block for the old reroutes on the
+        wire: they stand between the two, so the source is not flush to the pin."""
+        n = max((len(self.inline_knots(e)) for e in self.data_out.get(s, ()) if e.dst in inblock), default=0)
+        return n * KNOT_W + (n + 1) * KNOT_INLINE if n else 0
+
+    def route_inline_knots(self, e, knots, p0, p1):
+        """The old reroutes of a short wire between a flush Self-Reference / getter and its call stand in a row on the
+        target's pin line, evenly between the two pins: the wire runs straight through them (none is deleted, none
+        is left hanging under the node). False when the pins leave no room for the row (the router takes over)."""
+        (x0, y0), (x1, y1) = p0, p1
+        n = len(knots)
+        room = x1 - x0
+        if n == 0 or room < n * KNOT_W + (n + 1) * 8 or any(kk in self.pos for kk in knots):
+            return False
+        step = (room - n * KNOT_W) / float(n + 1)
+        for i, kk in enumerate(knots):
+            self.set_pos(kk, self.gx(x0 + step * (i + 1) + KNOT_W * i), y1 - KNOT_H / 2.0)
+        return True
+
     def place_block(self, k, left_x, line_y, top, root_x=None):
         """Place node k, its provider block to the left, then its exec subtree."""
         n = self.n(k)
@@ -1714,9 +1877,9 @@ class Layout:
                     feeds[s].append((e.dst, e.dpin, e.spin))
         # a provider that also feeds a node further on (outside this block) leaves room for the reroute knot
         # of that wire between itself and its near consumer; flush, its wire would cut through the consumer
-        gap = {s: GAP_DATA + (KNOT_LEAD + KNOT_W
-                              if any(e.dst not in inblock and e.dst in self.scope for e in self.data_out.get(s, []))
-                              else 0)
+        gap = {s: GAP_DATA + max(KNOT_LEAD + KNOT_W
+                                 if any(e.dst not in inblock and e.dst in self.scope for e in self.data_out.get(s, []))
+                                 else 0, self.inline_knot_room(s, inblock))
                for (s, _c, _cp, _sp) in order}
         rel = {k: 0}
         for (s, consumer, _cp, _sp) in provs:
@@ -1888,6 +2051,11 @@ class Layout:
         knots = list(e.knots)
         ignore = {e.src, e.dst} | set(knots)
         obst = self.obstacles()
+        if self.try_drop(e, obst):
+            return
+        inl = self.inline_knots(e)
+        if inl and self.route_inline_knots(e, inl, (x0, y0), (x1, y1)):
+            return
         if not knots:
             hit = self.view.path_hits([(x0, y0), (x1, y1)], obst, ignore)
             if hit is None:
@@ -1906,8 +2074,8 @@ class Layout:
                     lane = self.lane_below(x0, x1, min(y0, y1))
                 self.lanes.append((min(x0, x1), max(x0, x1), lane))
                 extra = ""
-                if self.n(e.src).cls == "K2Node_VariableGet":
-                    extra = ", or give %s its own copy of this getter" % self.n(e.dst).label()
+                if copyable_source(self.n(e.src)):
+                    extra = ", or give %s its own copy of %s" % (self.n(e.dst).label(), self.n(e.src).label())
                 self.notes.append(("warn", "wire_cross",
                                    "wire %s.%s -> %s.%s passes through %s; add 2 reroute nodes on it "
                                    "(double-click the wire) and re-run: they will go to a lane at y=%d%s"
@@ -2277,6 +2445,15 @@ class Layout:
                 out.append(c)
             if len(out) >= 24:
                 break
+        if loop_ends is not None:
+            # the reroutes of a loop-back wire stand over (under) the END pins, so the lane must clear the end
+            # nodes' whole height by LOOP_LANE_GAP (rule 5a): a lane taken from the top of some node in the
+            # middle (a Self right beside the target) can fall inside an end node's rows - the reroute would
+            # sit on the node and resolve_overlaps would push it down across everything
+            ends = [self.view.box(k) for k in loop_ends if self.n(k).kind != "knot"]
+            half = KNOT_H // 2
+            out = [c for c in out if all(c + half + LOOP_LANE_GAP <= by0 or c - half - LOOP_LANE_GAP >= by1
+                                         for (_bx0, by0, _bx1, by1) in ends)]
         return out
 
     def lane_below(self, x0, x1, ytop):
@@ -3272,8 +3449,156 @@ def bbox(view, keys):
 # ---------------------------------------------------------------------------
 # Validation
 # ---------------------------------------------------------------------------
-def analyze(g, view, scope, comments=None, check_external=True, classes=None, reroutes=None):
-    """reroutes: {(src, spin, dst, dpin): [knot keys]} - wires the layout put on new reroute nodes"""
+def dangling_knots(g):
+    """Reroutes that still link to something but lie on no wire of the logic: a loose end of a wire whose node on
+    the other end was deleted (a knot with only an output into a knot / node, or a run of such knots). Nothing
+    flows through them; _collapse_knots never sees them, so routing would never move them."""
+    on_wire = {kk for e in g.logical for kk in e.knots}
+    return {k for k, n in g.nodes.items() if n.kind == "knot" and k not in on_wire
+            and any(ok in g.nodes for p in n.pins for (ok, _op) in p.links)}
+
+
+def exec_gaps(g, view, keys):
+    """exec_gap warnings (see gap_pairs)."""
+    return [("warn", "exec_gap", "%s stands %d px right of %s with nothing in between (limit %d) - nodes are not a "
+             "kilometre apart" % (g.nodes[d].label(), gap, g.nodes[s].label(), MAX_GAP), [s, d])
+            for gap, s, d in gap_pairs(g, view, keys) if gap > MAX_GAP]
+
+
+def gap_pairs(g, view, keys):
+    """(gap, predecessor, node) for every exec node of keys: the empty space between it and its nearest predecessor.
+    The space is measured along the wire's corridor (between the heights of the two exec pins, plus GAP_ROW) and
+    only nodes of the target's own connected logic fill it: a merge after a long side branch or a row under a tall
+    main line is fine, a node parked a screen away from the logic it continues is not. The target's own parameter
+    column (pure nodes that feed only it) is part of the target, not of the gap."""
+    keyset = set(keys)
+    parent = {}
+
+    def find(a):
+        parent.setdefault(a, a)
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    fan, din = defaultdict(set), defaultdict(list)
+    for e in g.logical:
+        if e.src in keyset and e.dst in keyset:
+            parent[find(e.src)] = find(e.dst)
+        if e.cat != "exec":
+            fan[e.src].add(e.dst)
+            din[e.dst].append(e)
+    boxes = {k: view.box(k) for k in keys if g.nodes[k].kind in ("exec", "pure")}
+    by_comp = defaultdict(list)
+    for k in boxes:
+        by_comp[find(k)].append(k)
+    best = {}
+    for e in g.logical:
+        if e.cat != "exec" or e.src == e.dst or e.src not in boxes or e.dst not in boxes:
+            continue
+        sb, db = boxes[e.src], boxes[e.dst]
+        if db[0] < sb[2] + 16:                     # a loop back or a backward wire: exec_loop / exec_backward
+            continue
+        block, left, todo = {e.dst}, db[0], [e.dst]
+        while todo:
+            k = todo.pop()
+            for de in din[k]:
+                p = de.src
+                if p in block or p not in boxes or g.nodes[p].kind != "pure" or not fan[p] <= block:
+                    continue
+                block.add(p)
+                todo.append(p)
+                if boxes[p][0] >= sb[2]:
+                    left = min(left, boxes[p][0])
+        y0, y1 = view.pin_abs(e.src, e.spin)[1], view.pin_abs(e.dst, e.dpin)[1]
+        lo, hi = min(y0, y1) - GAP_ROW, max(y0, y1) + GAP_ROW
+        edge = sb[2]
+        for k in by_comp[find(e.dst)]:
+            b = boxes[k]
+            if k not in block and edge < b[2] <= left and b[3] > lo and b[1] < hi:
+                edge = b[2]
+        gap = left - edge
+        if e.dst not in best or gap < best[e.dst][0]:
+            best[e.dst] = (gap, e.src)
+    return sorted(((gap, s, d) for d, (gap, s) in best.items()), key=lambda t: (-t[0], t[2]))
+
+
+def gap_block(g, d, movable):
+    """What slides left when node d stands a kilometre from its predecessor: d, everything it runs, their own
+    parameters and the reroutes inside, plus the feeder chains that only flow into it (a chain nothing else
+    reads from - an unconnected chain or a cross call merging there - comes along instead of holding the block
+    back). None if the block holds a node that may not move or runs back into what stands before it."""
+    tail = own_providers(g, exec_reachable(g, [d]))
+    if not tail <= movable:
+        return None
+    outs, ins = defaultdict(set), defaultdict(set)
+    for e in g.logical:
+        outs[e.src].add(e.dst)
+        ins[e.dst].add(e.src)
+    has_exec_in = {e.dst for e in g.logical if e.cat == "exec" and e.src != e.dst}
+    block = set(tail)
+    for r, n in g.nodes.items():
+        if n.kind != "exec" or r in has_exec_in or r in block:
+            continue
+        chain = own_providers(g, exec_reachable(g, [r]))
+        if chain & block or not chain <= movable:
+            continue
+        flows = set().union(*(outs[k] for k in chain)) - chain
+        feeds = set().union(*(ins[k] for k in chain)) - chain
+        if flows and flows <= tail and not feeds:
+            block |= chain
+    return block
+
+
+def compact_gaps(g, pos, movable, notes=None):
+    """Rule 11 - nodes are not a kilometre apart. A node that stands more than MAX_GAP right of its nearest
+    predecessor is pulled back to it together with its block (gap_block) as one rigid piece: nothing inside the
+    block changes. The block slides left until the gap is GAP_EXEC, until another wire into the block would point
+    backwards (a merge stays right of all its inputs), or until it would come closer than GAP_V to a node outside
+    it. Reroutes of wires that cross the block's border are left to routing. Returns the moved keys."""
+    view = View(g, pos)
+    keys = [k for k, n in g.nodes.items() if n.kind != "comment"]
+    solid = [k for k in keys if g.nodes[k].kind in ("exec", "pure", "knot")]
+    moved, tried = set(), set()
+    for _ in range(64):
+        pairs = [(gap, s, d) for gap, s, d in gap_pairs(g, view, keys) if gap > MAX_GAP and d not in tried]
+        if not pairs:
+            break
+        gap, s, d = pairs[0]
+        tried.add(d)
+        block = gap_block(g, d, movable)
+        if not block or s in block:
+            continue
+        shift = gap - GAP_EXEC
+        for e in g.logical:                    # every other wire into the block keeps pointing forwards
+            if e.dst in block and e.src not in block:
+                need = GAP_EXEC if e.cat == "exec" else GAP_DATA
+                shift = min(shift, view.box(e.dst)[0] - view.box(e.src)[2] - need)
+        boxes = [view.box(k) for k in block if g.nodes[k].kind != "comment"]
+        for o in solid:                        # slide until the block touches a node outside it
+            if o in block:
+                continue
+            ob = view.box(o)
+            for b in boxes:
+                if ob[2] <= b[0] and ob[3] + GAP_V > b[1] and ob[1] - GAP_V < b[3]:
+                    shift = min(shift, b[0] - ob[2] - GAP_V)
+        shift = int(shift) // GRID * GRID
+        if shift < GRID or gap - shift > MAX_GAP and shift < gap // 4:
+            continue
+        for k in block:
+            x, y = view.xy(k)
+            pos[k] = (x - shift, y)
+        moved |= block
+        if notes is not None:
+            notes.append(("info", "gap_closed", "%s and the %d node(s) after it pulled %d px left to %s "
+                          "(the gap was %d px)" % (g.nodes[d].label(), len(block) - 1, shift,
+                                                   g.nodes[s].label(), gap), [d]))
+    return moved
+
+
+def analyze(g, view, scope, comments=None, check_external=True, classes=None, reroutes=None, drop_knots=True):
+    """reroutes: {(src, spin, dst, dpin): [knot keys]} - wires the layout put on new reroute nodes;
+    drop_knots: report old reroutes on short clear wires (redundant_knot, rule 5b)"""
     reroutes = reroutes or {}
     issues = []
     keys = [k for k in scope if k in g.nodes and g.nodes[k].kind != "comment"]
@@ -3342,7 +3667,12 @@ def analyze(g, view, scope, comments=None, check_external=True, classes=None, re
                     issues.append(("info", "exec_bent", "exec wire %s -> %s bends by %d px"
                                    % (sn.label(), dn.label(), abs(y0 - y1)), [e.src, e.dst]))
         else:
-            if db[0] < sb[2]:          # touching is fine: a getter may sit flush against the node it feeds
+            if sn.kind == "pure" and 0 <= db[0] - sb[2] < GAP_DATA:
+                # rule 2: a parameter keeps GAP_DATA (N) px from the node it feeds, or its pin sits on the call's pin
+                issues.append(("warn", "param_close", "%s is only %d px left of %s (a parameter keeps at least %d px "
+                               "from the node it feeds)" % (sn.label(), db[0] - sb[2], dn.label(), GAP_DATA),
+                               [e.src, e.dst]))
+            if db[0] < sb[2]:
                 hint = ""
                 if sn.kind == "pure" and e.src not in fed and len(fan[e.src]) > 1:
                     hint = (" - it is shared with %d other node(s) and cannot sit left of all of them: give %s "
@@ -3353,6 +3683,19 @@ def analyze(g, view, scope, comments=None, check_external=True, classes=None, re
                                % (sn.label(), dn.label(), hint), [e.src, e.dst]))
             if sn.kind == "pure":
                 consumers[e.src].append(e)
+    # one Self-Reference wired into several calls: every call gets its own copy (the layout makes them). A self
+    # getter is copied only when its chain is laid out anyway (far_provider / data_backward / wire_cross say so)
+    out_map, order = data_out_map(g), exec_order(g, scope)
+    owners = owner_fn(g, out_map)
+    for k in keys:
+        if g.nodes[k].cls != "K2Node_Self" or not copyable_source(g.nodes[k]):
+            continue
+        groups = shared_source_groups(g, k, out_map, owners, order, scope)
+        if groups:
+            names = sorted({g.nodes[e.dst].label() for es in groups for e in es})
+            issues.append(("warn", "shared_source", "%s feeds %d different calls (%s%s): give each call its own copy"
+                           % (g.nodes[k].label(), len(groups) + 1, ", ".join(names[:3]),
+                              ", ..." if len(names) > 3 else ""), [k]))
     for s, es in consumers.items():
         best = None
         for e in es:
@@ -3364,7 +3707,38 @@ def analyze(g, view, scope, comments=None, check_external=True, classes=None, re
         if best and (best[0] > 480 or best[1] > 320):
             issues.append(("warn", "far_provider", "%s is %d px left / %d px off its nearest consumer"
                            % (g.nodes[s].label(), best[0], best[1]), [s]))
+    # nodes are not a kilometre apart: an exec node right after its predecessor, a loose reroute next to its link
+    issues.extend(exec_gaps(g, view, keys))
+    for k in sorted(dangling_knots(g) & set(keys)):
+        c = view.box(k)
+        cx, cy = (c[0] + c[2]) / 2.0, (c[1] + c[3]) / 2.0
+        near = min(((max(abs(px - cx), abs(py - cy)), ok) for p in g.nodes[k].pins for (ok, op) in p.links
+                    if ok in g.nodes for (px, py) in [view.pin_abs(ok, op)]), default=None)
+        if near and near[0] > MAX_GAP:
+            issues.append(("warn", "far_knot", "reroute node at %d,%d is a loose end of a wire (its other end was "
+                           "deleted) %d px away from %s, the only thing it links to"
+                           % (c[0], c[1], near[0], g.nodes[near[1]].label()), [k]))
     obst = [k for k, n in g.nodes.items() if n.kind in ("exec", "pure")]
+    if drop_knots:
+        # rule 5b: reroute nodes on a short forward wire with a clear straight path are litter
+        use = knot_use(g)
+        for e in g.logical:
+            if not e.knots or e.src not in scope or e.dst not in scope or any(kk not in scope for kk in e.knots):
+                continue
+            ks = direct_chain(g, e, use)
+            if ks and short_direct(view, e, obst, e.cat == "exec" and reaches(e.dst, e.src)):
+                issues.append(("warn", "redundant_knot", "%d reroute node(s) on the short wire %s -> %s: nothing is in "
+                               "its way, connect it directly"
+                               % (len(ks), g.nodes[e.src].label(), g.nodes[e.dst].label()), [e.src, e.dst] + ks))
+    # rule 2б: an argument of a function that reaches its consumer over a long wire or reroute nodes
+    for e in param_candidates(g, scope, ()):
+        if not short_direct(view, e, obst):
+            ks = list(e.knots)
+            pin = g.nodes[e.src].pin(e.spin)
+            issues.append(("warn", "param_far", "argument %s of %s reaches %s over %s: give it its own getter "
+                           "next to %s" % (pin.label or pin.name, g.nodes[e.src].label(), g.nodes[e.dst].label(),
+                                          "%d reroute node(s)" % len(ks) if ks else "a long wire",
+                                          g.nodes[e.dst].label()), [e.src, e.dst] + ks))
     for e in g.raw:
         if e.src not in scope and e.dst not in scope:
             continue
@@ -3505,13 +3879,33 @@ def write_t3d(g, pos, comments, layout):
     lines = list(g.lines)
     blocks = list(g.blocks)
     copies = getattr(layout, "copies", []) if layout else []
+    # deleted reroutes (rule 5b): the wire runs straight from the (original) source to the consumer, the knot blocks
+    # go. A wire that moved to a getter copy is wired from the original here: the loop below takes it from there.
+    for rec in (layout.dropped if layout else []):
+        e = rec["edge"]
+        sn, dn = g.nodes[e.src], g.nodes[e.dst]
+        sp, dp = sn.pin(e.spin), dn.pin(e.dpin)
+        on, op = sn, sp
+        if getattr(sn, "copy_of", None):
+            on = g.nodes[sn.copy_of]
+            op = next(pn for pn in on.pins if pn.out and pn.name == sp.name)
+        if op.line is not None:
+            lines[op.line] = relink_line(lines[op.line], rec["first"], (dn.key, dp.key))
+        if dp.line is not None:
+            lines[dp.line] = relink_line(lines[dp.line], rec["last"], (on.key, op.key))
+        for kn in rec["nodes"].values():
+            if kn.block is not None:
+                s0, e0 = g.blocks[kn.block]
+                for i in range(s0, e0 + 1):
+                    lines[i] = None
     for ck, k, es in copies:                  # the consumers take the copy, the original drops those links
         n, c = g.nodes[k], g.nodes[ck]
         for e in es:
             op = next(pn for pn in n.pins if pn.out and pn.name == c.pin(e.spin).name)
+            hk, hp = edge_head(g, e)             # the consumer, or the first old reroute on the wire
             if op.line is not None:
-                lines[op.line] = lines[op.line].replace("%s %s," % (e.dst, e.dpin), "")
-            dp = g.nodes[e.dst].pin(e.dpin)
+                lines[op.line] = lines[op.line].replace("%s %s," % (hk, hp), "")
+            dp = g.nodes[hk].pin(hp)
             if dp is not None and dp.line is not None:
                 lines[dp.line] = relink_line(lines[dp.line], (k, op.key), (ck, e.spin))
     # relink edges that got new knots (edit pin lines first; positions do not change line count)
@@ -3565,7 +3959,7 @@ def write_t3d(g, pos, comments, layout):
             x, y = pos[k]
             set_prop_line(lines, s, e, "NodePosY", int(y))
             set_prop_line(lines, s, e, "NodePosX", int(x))
-    out = "\n".join(lines).rstrip("\n")
+    out = "\n".join(ln for ln in lines if ln is not None).rstrip("\n")
     for b in extra_blocks:
         out += "\n" + b
     rr = {(e.src, e.spin, e.dst, e.dpin): ks for (e, ks) in (layout.edge_rewrites if layout else [])}
@@ -3759,7 +4153,8 @@ def load_input(args):
 
 def verify_graphs(g0, g1):
     """The iron rule of the skill: only positions change. Compares a graph before and after `apply`:
-    - no node is gone (comments, reroutes and getters included) - the skill never deletes;
+    - no node is gone (comments, getters, calls included) - the skill never deletes; the one exception is a plain
+      pass-through reroute of a wire that is short and clear (rule 5b): it may be gone, the wire runs direct;
     - the logical wiring is identical: every wire of the old graph, reroutes collapsed, is still there between the
       same pins, and nothing new is wired (a getter copy counts as its variable: it feeds the same pin);
     - the only new nodes are reroutes and getter copies, and none of them hangs unplugged.
@@ -3775,8 +4170,17 @@ def verify_graphs(g0, g1):
         out = Counter()
         for e in g.logical:
             s, d = g.nodes[e.src], g.nodes[e.dst]
-            if s.cls.endswith("K2Node_VariableGet") and s.var_name:
+            vr = s.props.get("VariableReference", "")
+            if s.cls.endswith("K2Node_FunctionEntry") and e.cat != "exec":
+                # an argument of the function: the entry's pin and a getter of that argument are the same value
+                sk = ("param", entry_function(g, s), pname(s, e.spin))
+            elif s.cls.endswith("K2Node_VariableGet") and s.var_name and member_field(vr, "MemberScope") \
+                    and "bSelfContext=True" not in vr and not member_field(vr, "MemberGuid"):
+                sk = ("param", member_field(vr, "MemberScope"), s.var_name)
+            elif s.cls.endswith("K2Node_VariableGet") and s.var_name:
                 sk = ("var", s.var_name)
+            elif s.cls.endswith("K2Node_Self"):                  # every Self-Reference is the same value
+                sk = ("var", "Self")
             else:
                 sk = (gid(s), pname(s, e.spin))
             out[(sk, gid(d), pname(d, e.dpin))] += 1
@@ -3784,15 +4188,19 @@ def verify_graphs(g0, g1):
 
     def describe(k):
         (sk, dst, dpin), n = k
-        return "%s -> %s.%s%s" % (sk[1] if sk[0] == "var" else "%s.%s" % (sk[0][:8], sk[1]), dst[:8], dpin,
-                                  " (x%d)" % n if n > 1 else "")
+        src = sk[1] if sk[0] == "var" else "argument %s of %s" % (sk[2], sk[1]) if sk[0] == "param" \
+            else "%s.%s" % (sk[0][:8], sk[1])
+        return "%s -> %s.%s%s" % (src, dst[:8], dpin, " (x%d)" % n if n > 1 else "")
 
     problems, notes = [], []
     # only nodes with a NodeGuid are the graph's own: a block without one is the empty declaration of a node that
     # lives in a collapsed sub-graph (K2Node_Composite) - ue_graph.py cannot address it, and it has no wires here
     ids0 = {gid(n): n for n in g0.nodes.values() if n.guid}
     ids1 = {gid(n): n for n in g1.nodes.values() if n.guid}
-    gone = [ids0[i] for i in ids0 if i not in ids1]
+    # the one thing the skill deletes (rule 5b): a plain pass-through reroute of a wire that runs direct now
+    use0 = knot_use(g0)
+    dropped = [ids0[i] for i in ids0 if i not in ids1 and ids0[i].kind == "knot" and use0.get(ids0[i].key, 0) == 1]
+    gone = [ids0[i] for i in ids0 if i not in ids1 and ids0[i] not in dropped]
     for n in gone[:30]:
         problems.append("deleted node: %s (%s)" % (n.label(), n.cls.split(".")[-1]))
     if len(gone) > 30:
@@ -3805,7 +4213,7 @@ def verify_graphs(g0, g1):
         problems.append("new wire: " + describe(k))
     added = [ids1[i] for i in ids1 if i not in ids0]
     knots = [n for n in added if n.kind == "knot"]
-    copies = [n for n in added if n.cls.endswith("K2Node_VariableGet")]
+    copies = [n for n in added if n.cls.endswith(("K2Node_VariableGet", "K2Node_Self"))]
     comments = [n for n in added if n.kind == "comment"]
     other = [n for n in added if n not in knots and n not in copies and n not in comments]
     for n in other[:30]:
@@ -3814,8 +4222,9 @@ def verify_graphs(g0, g1):
         if not any(p.links for p in n.pins):
             problems.append("new %s hangs unplugged at (%d, %d)" % ("reroute" if n.kind == "knot" else "getter", n.x, n.y))
     moved = sum(1 for i in ids0 if i in ids1 and (ids0[i].x, ids0[i].y) != (ids1[i].x, ids1[i].y))
-    notes.append("nodes %d -> %d: %d moved, +%d reroute(s), +%d getter copy(ies), +%d comment(s)"
-                 % (len(g0.nodes), len(g1.nodes), moved, len(knots), len(copies), len(comments)))
+    notes.append("nodes %d -> %d: %d moved, +%d reroute(s), -%d reroute(s) of short wires, +%d getter copy(ies), "
+                 "+%d comment(s)" % (len(g0.nodes), len(g1.nodes), moved, len(knots), len(dropped), len(copies),
+                                     len(comments)))
     notes.append("logical wires %d -> %d (identical: %s)" % (sum(e0.values()), sum(e1.values()), not lost and not new))
     return problems, notes
 
@@ -3873,7 +4282,68 @@ def list_graph(g, args):
                                     for c in comments]}, f, ensure_ascii=False, indent=1)
 
 
-COPY_PREFIX = "K2Node_VariableGet_KS"      # T3D name of a getter copy made by split_shared_getters
+COPY_SUFFIX = "_KS"        # T3D name of a copy made by split_shared_getters: <class>_KS<n>
+
+
+def copyable_source(n):
+    """A pure node that takes no input and always yields the same value: Self-Reference, or the getter of a member
+    variable of this Blueprint. Such a node may feed several calls; the layout gives every call its own copy, so
+    the value never comes from a node standing far away (the same wire, the same value, the same logic)."""
+    if n.kind != "pure" or any(pn.links for pn in n.pins if not pn.out):
+        return False
+    if n.cls == "K2Node_Self":
+        return True
+    return n.cls == "K2Node_VariableGet" and "bSelfContext=True" in n.props.get("VariableReference", "")
+
+
+def knot_use(g):
+    """Reroute key -> the number of logical wires that run through it (2+ = a fan-out / fan-in knot)."""
+    return Counter(kk for e in g.logical for kk in e.knots)
+
+
+def direct_chain(g, e, use):
+    """The old reroutes of the logical wire e when they are plain pass-throughs of this one wire (the chain the
+    layout may delete when the wire is short, rule 5b), else []: every knot is a reroute with one wire in and one
+    wire out, carries no other wire and no bubble comment (the user wrote that). A fan-out / fan-in reroute, a
+    loose end or a knot of another wire is never touched."""
+    if not e.knots:
+        return []
+    for kk in e.knots:
+        n = g.nodes.get(kk)
+        if n is None or n.kind != "knot" or not n.guid or use.get(kk, 0) != 1 or n.props.get("NodeComment"):
+            return []
+        if len(n.pins) != 2 or any(len(p.links) != 1 for p in n.pins):
+            return []
+    return list(e.knots)
+
+
+def swap_link(links, old, new):
+    """links (a pin's (node key, pin key) list) with the entry old replaced by new; new is added when old is not
+    there, and never twice."""
+    old, new = tuple(old), tuple(new)
+    out = []
+    for lk in links:
+        lk = new if tuple(lk) == old else tuple(lk)
+        if lk not in out:
+            out.append(lk)
+    if new not in out:
+        out.append(new)
+    return out
+
+
+def short_direct(view, e, obst, loop=False):
+    """True when the wire e is short, goes forward and a straight wire between its two pins touches no node: it
+    needs no reroute nodes. A loop-back (the target stands left of the source - Do Once Reset, the Break of a
+    ForEach loop with Break - or the exec wire of a loop) always needs them: the chain is wired backwards."""
+    if loop:
+        return False
+    x0, y0 = view.pin_abs(e.src, e.spin)
+    x1, y1 = view.pin_abs(e.dst, e.dpin)
+    if not MIN_DIRECT_DX <= x1 - x0 <= SHORT_WIRE:
+        return False
+    if abs(y1 - y0) > (GRID if e.cat == "exec" else DIRECT_DY):
+        return False
+    return view.path_hits([(x0, y0), (x1, y1)], obst, {e.src, e.dst} | set(e.knots)) is None
 
 
 def exec_order(g, scope):
@@ -3897,9 +4367,9 @@ def exec_order(g, scope):
 def clone_getter(g, k):
     n = g.nodes[k]
     i = 1
-    while "%s%d" % (COPY_PREFIX, i) in g.nodes:
+    while "%s%s%d" % (n.cls, COPY_SUFFIX, i) in g.nodes:
         i += 1
-    ck = "%s%d" % (COPY_PREFIX, i)
+    ck = "%s%s%d" % (n.cls, COPY_SUFFIX, i)
     c = Node(ck, n.cls)
     for a in ("title", "subtitle", "x", "y", "adv", "compact", "compact_title", "event", "kind", "func_name",
               "func_class", "var_name", "is_pure_hint", "w", "h"):
@@ -3917,32 +4387,46 @@ def clone_getter(g, k):
     return ck
 
 
+def edge_head(g, e):
+    """(node key, pin key) the first piece of the logical edge e plugs into: its first old reroute, or the consumer."""
+    if e.knots:
+        kn = g.nodes[e.knots[0]]
+        return kn.key, next(p.key for p in kn.pins if not p.out)
+    return e.dst, e.dpin
+
+
 def move_wire_to_copy(g, e, ck):
-    """Rewire the logical edge e (getter -> consumer, no reroutes on it) to come out of the copy ck."""
+    """Rewire the logical edge e (source -> consumer) to come out of the copy ck. A wire that already has old
+    reroutes on it is cut at its first piece: the copy feeds the first reroute, the reroutes stay."""
     k = e.src
     sp = g.nodes[k].pin(e.spin)
     cp = next(q for q in g.nodes[ck].pins if q.out and q.name == sp.name)
+    hk, hp = edge_head(g, e)
+    moved = False
     for r in g.raw:
-        if (r.src, r.spin, r.dst, r.dpin) == (k, e.spin, e.dst, e.dpin):
+        if (r.src, r.spin, r.dst, r.dpin) == (k, e.spin, hk, hp):
             r.src, r.spin = ck, cp.key
-    sp.links = [l for l in sp.links if tuple(l) != (e.dst, e.dpin)]
-    cp.links.append((e.dst, e.dpin))
-    dp = g.nodes[e.dst].pin(e.dpin)
-    dp.links = [(ck, cp.key) if tuple(l) == (k, e.spin) else l for l in dp.links]
+            moved = True
+    if moved:                       # a reroute that fans out to several pins of one call is moved once
+        sp.links = [l for l in sp.links if tuple(l) != (hk, hp)]
+        cp.links.append((hk, hp))
+        dp = g.nodes[hk].pin(hp)
+        dp.links = [(ck, cp.key) if tuple(l) == (k, e.spin) else l for l in dp.links]
     e.src, e.spin = ck, cp.key
 
 
-def split_shared_getters(g, scope, frozen):
-    """A self getter (member variable, no input) that feeds several exec nodes (directly or through pure
-    nodes) gets a copy next to each of them: one getter cannot stand flush to all its consumers, and its wires
-    would run along the chain through other nodes (the rule for built chains: every node its own getter).
-    The first consumer in reading order keeps the original; wires with reroutes on them stay as they are.
-    Returns [(copy key, original key, [moved logical edges])]; the copies join the scope."""
+def data_out_map(g):
+    """Source node -> its logical data wires."""
     out_map = defaultdict(list)
     for e in g.logical:
         if e.cat != "exec":
             out_map[e.src].append(e)
-    order = exec_order(g, scope)
+    return out_map
+
+
+def owner_fn(g, out_map):
+    """owners(k): the exec nodes a node runs under (an exec node is its own owner; a pure node runs under every
+    exec node its value reaches through other pure nodes)."""
     memo = {}
 
     def owners(k, seen=()):
@@ -3955,46 +4439,193 @@ def split_shared_getters(g, scope, frozen):
                     res |= owners(e.dst, seen + (k,))
             memo[k] = frozenset(res)
         return memo[k]
+    return owners
 
+
+def shared_source_groups(g, k, out_map, owners, order, scope=None, frozen=()):
+    """The wires of the source node k that must move to copies: the consumers are grouped by the exec node they run
+    under, the first group in reading order keeps the original, every other group gets a copy of its own.
+    Returns [[logical edges of one group], ...]. Several pins of one call share one copy. A wire with old
+    reroutes is moved too (the copy feeds its first reroute) - unless that reroute fans out to calls of different
+    groups: it stays on the original."""
+    es, heads = [], defaultdict(set)
+    for e in out_map.get(k, ()):
+        if e.dst in frozen or (scope is not None and e.dst not in scope):
+            continue
+        # a pure node that runs nothing (a dead end: its output feeds no exec node) is its own owner
+        ow = owners(e.dst) or frozenset(["~" + e.dst])
+        es.append((e, ow))
+        if e.knots:
+            heads[e.knots[0]].add(ow)
+    by_owner = {}
+    for e, ow in es:
+        if e.knots and len(heads[e.knots[0]]) > 1:
+            continue
+        by_owner.setdefault(ow, []).append(e)
+    if len(by_owner) < 2:
+        return []
+    keys = sorted(by_owner, key=lambda ow: min(order.get(o, 1 << 30) for o in ow))
+    kept = set(keys[0])
+    groups = []
+    for ow in keys[1:]:
+        if ow & kept:                                        # the same exec node: one source feeds it
+            kept |= ow
+            continue
+        groups.append(by_owner[ow])
+    return groups
+
+
+def split_shared_getters(g, scope, frozen):
+    """A shared source node - Self-Reference or a self getter (member variable, no input) - that feeds several
+    exec nodes (directly or through pure nodes) gets a copy next to each of them: one node cannot stand flush to
+    all its consumers, and its wires would run along the chain through other nodes (the rule for built chains:
+    every call its own Self / getter). The first consumer in reading order keeps the original.
+    Returns [(copy key, original key, [moved logical edges])]; the copies join the scope."""
+    out_map = data_out_map(g)
+    order = exec_order(g, scope)
+    owners = owner_fn(g, out_map)
     copies = []
     for k in sorted(scope - frozen):
-        n = g.nodes[k]
-        if (n.cls != "K2Node_VariableGet" or n.kind != "pure"
-                or "bSelfContext=True" not in n.props.get("VariableReference", "")
-                or any(pn.links for pn in n.pins if not pn.out)):
+        if not copyable_source(g.nodes[k]):
             continue
-        by_owner = {}
-        for e in out_map.get(k, ()):
-            if e.knots or e.dst not in scope or e.dst in frozen:
-                continue
-            # a pure node that runs nothing (a dead end: its output feeds no exec node) is its own owner
-            ow = owners(e.dst) or frozenset(["~" + e.dst])
-            by_owner.setdefault(ow, []).append(e)
-        if len(by_owner) < 2:
-            continue
-        keys = sorted(by_owner, key=lambda ow: min(order.get(o, 1 << 30) for o in ow))
-        kept = set(keys[0])
-        for ow in keys[1:]:
-            if ow & kept:                                    # the same exec node: one getter feeds it
-                kept |= ow
-                continue
+        for edges in shared_source_groups(g, k, out_map, owners, order, scope, frozen):
             ck = clone_getter(g, k)
-            for e in by_owner[ow]:
+            for e in edges:
                 move_wire_to_copy(g, e, ck)
             scope.add(ck)
-            copies.append((ck, k, list(by_owner[ow])))
+            copies.append((ck, k, list(edges)))
+    return copies
+
+
+def entry_function(g, n):
+    """Name of the function a K2Node_FunctionEntry starts (its graph's name)."""
+    return member_field(n.props.get("FunctionReference", ""), "MemberName") or n.title or g.graph_name
+
+
+def entry_param_edge(g, e):
+    """True for a data wire out of an argument pin of a function entry (K2Node_FunctionEntry): the value of an
+    argument can be read anywhere in the function through a getter of that argument (rule 2б)."""
+    if e.cat == "exec":
+        return False
+    n = g.nodes.get(e.src)
+    p = n.pin(e.spin) if n is not None else None
+    return n is not None and n.cls == "K2Node_FunctionEntry" and p is not None and p.out and p.cat != "exec"
+
+
+def wire_key(e):
+    return (e.src, e.spin, e.dst, e.dpin)
+
+
+def clone_param_getter(g, ek, pin):
+    """A new getter of the argument `pin` of the function entry ek: K2Node_VariableGet with
+    VariableReference=(MemberScope="<function>",MemberName="<argument>") - the node the editor makes when you drag
+    an argument off the entry node with Ctrl held. Its output pin is the argument pin's twin."""
+    en = g.nodes[ek]
+    fn = entry_function(g, en)
+    i = 1
+    while "K2Node_VariableGet%s%d" % (COPY_SUFFIX, i) in g.nodes:
+        i += 1
+    ck = "K2Node_VariableGet%s%d" % (COPY_SUFFIX, i)
+    c = Node(ck, "K2Node_VariableGet")
+    c.title = c.var_name = pin.name
+    c.props = {"VariableReference": '(MemberScope="%s",MemberName="%s")' % (fn, pin.name)}
+    c.guid = new_guid()
+    c.x, c.y = en.x, en.y
+    q = Pin(**{a: getattr(pin, a) for a in Pin.__slots__})
+    q.key, q.links, q.line = new_guid(), [], None
+    q.hidden = q.advanced = q.ignored = False
+    c.pins.append(q)
+    c.compact, c.compact_title = True, ""
+    c.copy_of = ek
+    c.param = (fn, pin.name)
+    classify(c)
+    measure(c)
+    g.nodes[ck] = c
+    return ck
+
+
+def param_candidates(g, scope, frozen):
+    """The argument wires of a function entry the layout may give a getter of their own (rule 2б): both ends in the
+    scope and not in a clean chain, and either no reroute on the wire or only plain pass-through ones (the layout
+    deletes those when the wire gets short). A wire through a shared / fan-out / commented reroute is left alone."""
+    use = knot_use(g)
+    out = []
+    for e in g.logical:
+        if not entry_param_edge(g, e) or e.src not in scope or e.dst not in scope or e.src in frozen \
+                or e.dst in frozen:
+            continue
+        if e.knots and not direct_chain(g, e, use):
+            continue
+        out.append(e)
+    return out
+
+
+def far_param_wires(g, scope, frozen, unconnected, classes0, args, copies):
+    """Keys (wire_key) of the argument wires of a function entry that would not run straight in the finished layout:
+    a trial layout of a copy of the graph is made, and a wire that ends up on reroute nodes, or longer than
+    SHORT_WIRE, or bent, or with a node in its way, needs a getter copy at its consumer instead (rule 2б). The
+    graph itself is not touched."""
+    cands = {wire_key(e) for e in param_candidates(g, scope, frozen)}
+    if not cands:
+        return set()
+    try:
+        g2, scope2, frozen2, unc2, cl2, copies2 = copy.deepcopy((g, scope, frozen, unconnected, classes0, copies))
+        with contextlib.redirect_stdout(io.StringIO()):
+            lay, pos, _, _, _ = run_layout(g2, scope2, frozen2, unc2, cl2, View(g2, {}), copy.copy(args), copies2)
+        after = View(g2, pos)
+        obst = [k for k, n in g2.nodes.items() if n.kind in ("exec", "pure")]
+        rewired = {wire_key(e) for (e, ks) in lay.edge_rewrites}
+        return {wire_key(e) for e in g2.logical
+                if wire_key(e) in cands and (wire_key(e) in rewired or e.knots or not short_direct(after, e, obst))}
+    except Exception as ex:                    # the rule is a refinement: a failed trial must not stop the layout
+        print("note: trial layout for the function argument copies failed (%s: %s) - argument copies skipped"
+              % (type(ex).__name__, ex))
+        return set()
+
+
+def split_param_getters(g, scope, frozen, far):
+    """Rule 2б: an argument of a function whose wire to a consumer is far (`far`, see far_param_wires) is read
+    through a local getter of that argument standing flush to the consumer, instead of a long wire / reroute nodes
+    from the entry node. One getter per (argument, consumer node): several pins of one call share it. The old
+    pass-through reroutes of the wire are deleted by the layout (rule 5b) once the wire is short.
+    Returns [(copy key, entry key, [moved logical edges])]; the getters join the scope."""
+    groups = {}
+    for e in param_candidates(g, scope, frozen):
+        if wire_key(e) in far:
+            groups.setdefault((e.src, e.spin, e.dst), []).append(e)
+    copies = []
+    for (ek, spin, dk) in sorted(groups, key=lambda t: (g.nodes[t[0]].label(), g.nodes[t[0]].pin(t[1]).name,
+                                                         g.nodes[t[2]].label(), t[2])):
+        ck = clone_param_getter(g, ek, g.nodes[ek].pin(spin))
+        for e in groups[(ek, spin, dk)]:
+            move_wire_to_copy(g, e, ck)
+        scope.add(ck)
+        copies.append((ck, ek, list(groups[(ek, spin, dk)])))
     return copies
 
 
 def plan_copies(g, pos, copies):
-    """Getter copies for ue_graph.py STAGE='apply' (add_get_variable_node, then the wires move to it)."""
+    """Copies of shared sources for ue_graph.py STAGE='apply' (a new Self-Reference node, or add_get_variable_node
+    for a getter; a getter of a function argument is made from a blank getter + its VariableReference - the entry
+    of the plan is marked "param"; then the wires move to it). A target is the consumer pin, or the input of the
+    first old reroute when the wire already has reroutes on it."""
     out = []
     for ck, k, es in copies:
         c, n = g.nodes[ck], g.nodes[k]
-        out.append({"key": ck, "guid": c.guid, "of": n.guid, "var": n.var_name, "title": n.label(),
-                    "pin": next(pn.name for pn in c.pins if pn.out), "x": int(pos[ck][0]), "y": int(pos[ck][1]),
-                    "targets": [{"dst": g.nodes[e.dst].guid, "dpin": g.nodes[e.dst].pin(e.dpin).name,
-                                 "dst_title": g.nodes[e.dst].label()} for e in es]})
+        targets, seen = [], set()
+        for e in es:
+            hk, hp = edge_head(g, e)
+            if (hk, hp) in seen:                 # one reroute feeding several pins of a call
+                continue
+            seen.add((hk, hp))
+            targets.append({"dst": g.nodes[hk].guid, "dpin": g.nodes[hk].pin(hp).name,
+                            "dst_title": g.nodes[e.dst].label()})
+        rec = {"key": ck, "guid": c.guid, "of": n.guid, "cls": c.cls, "var": c.var_name, "title": c.label(),
+               "pin": next(pn.name for pn in c.pins if pn.out), "x": int(pos[ck][0]), "y": int(pos[ck][1]),
+               "targets": targets}
+        if getattr(c, "param", None):
+            rec["param"] = {"scope": c.param[0], "name": c.param[1]}
+        out.append(rec)
     return out
 
 
@@ -4057,6 +4688,37 @@ def plan_knots(g, pos, lay):
     return out
 
 
+def plan_unknots(g, lay):
+    """Old reroutes the layout deleted on short clear wires (rule 5b), for ue_graph.py STAGE='apply': per wire the
+    two ends (GUID + pin name; the ORIGINAL source when the wire moved to a Self / getter copy - the copies are
+    made afterwards and take the wire from there) and the reroutes with the place they stood at (restore puts them
+    back). The apply plugs the wire straight in and deletes the reroutes."""
+    out = []
+    for rec in (lay.dropped if lay else []):
+        e = rec["edge"]
+        sn, dn = g.nodes[e.src], g.nodes[e.dst]
+        sp, dp = sn.pin(e.spin), dn.pin(e.dpin)
+        on, op = sn, sp
+        if getattr(sn, "copy_of", None):
+            on = g.nodes[sn.copy_of]
+            op = next(pn for pn in on.pins if pn.out and pn.name == sp.name)
+        keep = []
+        if e.cat != "exec":
+            for (lk, lpk) in dp.links:
+                ln = g.nodes.get(lk)
+                lp = ln.pin(lpk) if ln is not None and (lk, lpk) != (e.src, e.spin) else None
+                if lp is not None and getattr(ln, "copy_of", None):      # a copy does not exist yet: the original
+                    ln = g.nodes[ln.copy_of]
+                    lp = next((pn for pn in ln.pins if pn.out and pn.name == lp.name), None)
+                if lp is not None and ln.guid and (ln.key, lp.key) != (on.key, op.key):
+                    keep.append({"src": ln.guid, "spin": lp.name})
+        out.append({"src": on.guid, "spin": op.name, "src_title": on.label(),
+                    "dst": dn.guid, "dpin": dp.name, "dst_title": dn.label(), "cat": e.cat, "keep": keep,
+                    "knots": [{"id": rec["nodes"][k].guid, "x": int(rec["xy"][k][0]), "y": int(rec["xy"][k][1])}
+                              for k in rec["knots"]]})
+    return out
+
+
 def build_plan(g, pos, comments, issues_before, issues_after, lay=None):
     moves = []
     for k, (x, y) in pos.items():
@@ -4081,12 +4743,31 @@ def build_plan(g, pos, comments, issues_before, issues_after, lay=None):
                       "replace_id": old.guid if old else None,
                       "t3d": comment_t3d(dict(c, guid=new_guid()), "EdGraphNode_Comment_KS%d" % (i + 1))})
     return {"blueprint": g.blueprint, "graph": g.graph_name, "moves": moves, "comments": paste,
+            "unknots": plan_unknots(g, lay),
             "copies": plan_copies(g, pos, getattr(lay, "copies", [])),
             "knots": plan_knots(g, pos, lay),
             "comments_t3d": "\n".join(c["t3d"] for c in paste) + ("\n" if paste else ""),
             "known_comment_ids": [n.guid for n in g.nodes.values() if n.kind == "comment"],
             "summary_before": summarize(issues_before), "summary_after": summarize(issues_after),
             "issues": issues_json(g, issues_after)}
+
+
+def run_layout(g, scope, frozen, unconnected, classes0, before, args, copies):
+    """Comment groups + the layout run on the graph g. Sets the layout options on args. Returns
+    (layout, positions, comment groups, unconnected nodes, nodes of wires that cross into them). main() runs it
+    for real; far_param_wires() runs it on a copy of the graph as a trial."""
+    groups = comment_groups(g, before, scope, args, classes0, unconnected)
+    dead, cross = unconnected_cut(g, unconnected)
+    args.frozen = frozen
+    args.pack_groups = groups
+    args.unconnected_nodes = dead
+    args.unconnected_groups = [nodes for _, nodes in unconnected]
+    args.docks = unconnected_anchors(g, scope, unconnected, dead)
+    args.pack = not args.no_pack
+    lay = Layout(g, scope - frozen, args)
+    lay.copies = copies
+    pos = lay.run()
+    return lay, pos, groups, dead, cross
 
 
 def main(argv=None):
@@ -4127,8 +4808,12 @@ def main(argv=None):
     ap.add_argument("--anchor", choices=["root", "bbox"], default="root",
                     help="root: each chain's first node stays put; bbox: top-left of the scope stays put")
     ap.add_argument("--no-new-knots", action="store_true", help="never add reroute nodes")
+    ap.add_argument("--keep-knots", action="store_true",
+                    help="keep the old reroute nodes on short wires (by default a short forward wire with nothing in "
+                         "its way loses its pass-through reroutes and goes direct: rule 5b)")
     ap.add_argument("--no-copies", action="store_true",
-                    help="never give a shared self getter a copy next to each far consumer")
+                    help="never give a shared Self-Reference / self getter, or a far function argument, a copy next to each "
+                         "of its consumers")
     ap.add_argument("--force", action="store_true",
                     help="lay out every chain of the scope, also the ones that are already clean (no error/warning)")
     ap.add_argument("--fast", action="store_true", help="list: skip per-chain issue counts")
@@ -4174,6 +4859,7 @@ def main(argv=None):
         return 0
     # new reroutes: pasted with the T3D in scenario B, created and wired by ue_graph.py STAGE='apply' in A
     args.new_knots = not args.no_new_knots
+    args.drop_knots = not args.keep_knots
     # a T3D result goes back through Ctrl+V, which snaps to the grid; an API plan (--plan) keeps exact pin rows
     args.grid = (g.source == "t3d") and not args.plan
     scope = select_scope(g, args)
@@ -4181,7 +4867,11 @@ def main(argv=None):
     before = View(g, {})
     scope, unconnected = take_unconnected(g, before, scope, args)
     classes0 = classify_comments(g, before, scope)
-    issues_before = analyze(g, before, scope, check_external=ext, classes=classes0)
+    issues_before = analyze(g, before, scope, check_external=ext, classes=classes0, drop_knots=args.drop_knots)
+    if args.svg_before and args.mode == "layout":
+        # drawn now: the layout deletes reroutes and adds copies, the picture of the input must show the input
+        with open(args.svg_before, "w", encoding="utf-8") as f:
+            f.write(render_svg(g, before, list(scope), [], issues_before, "before"))
     if g.external_links and g.source == "t3d":
         names = sorted({(g.nodes[a].label(), b) for (a, _, b, _) in g.external_links})
         issues_before.append(("warn", "external_link",
@@ -4207,22 +4897,25 @@ def main(argv=None):
         print("not re-laid out (already clean, --force to lay them out too; packing may move them as a whole): %s"
               % ", ".join(sorted(g.nodes[k].label() for k in scope_roots(g, frozen) if g.nodes[k].kind == "exec")))
     copies = split_shared_getters(g, scope, frozen) if not args.no_copies else []
+    if not args.no_copies and g.source == "graph":
+        # rule 2б: inside a function an argument is read through a getter next to its consumer, not by a long wire
+        far = far_param_wires(g, scope, frozen, unconnected, classes0, args, copies)
+        copies += split_param_getters(g, scope, frozen, far)
     for ck, k, es in copies:
-        print("getter copy: %s for %s" % (g.nodes[k].label(), ", ".join(sorted({g.nodes[e.dst].label() for e in es}))))
-    groups = comment_groups(g, before, scope, args, classes0, unconnected)
-    dead, cross = unconnected_cut(g, unconnected)
-    args.frozen = frozen
-    args.pack_groups = groups
-    args.unconnected_nodes = dead
-    args.unconnected_groups = [nodes for _, nodes in unconnected]
-    args.docks = unconnected_anchors(g, scope, unconnected, dead)
-    args.pack = not args.no_pack
-    lay = Layout(g, scope - frozen, args)
-    lay.copies = copies
-    pos = lay.run()
+        print("%s copy: %s for %s" % ("Self" if g.nodes[k].cls == "K2Node_Self"
+                                      else "argument getter" if getattr(g.nodes[ck], "param", None) else "getter",
+                                      g.nodes[ck].label() if g.nodes[k].kind == "exec" else g.nodes[k].label(),
+                                      ", ".join(sorted({g.nodes[e.dst].label() for e in es}))))
+    lay, pos, groups, dead, cross = run_layout(g, scope, frozen, unconnected, classes0, before, args, copies)
     if (args.out_t3d or args.clip_out) and g.source == "t3d":
         snap_for_paste(g, pos)
     scope = lay.scope | frozen
+    gone = {kk for rec in lay.dropped for kk in rec["knots"]}      # deleted reroutes (rule 5b): not in the graph now
+    if gone:
+        dead, cross = dead - gone, cross - gone
+        for gr in groups:
+            gr["members"] = set(gr["members"]) - gone
+        args.docks = [(set(nodes) - gone, anchors) for (nodes, anchors) in args.docks]
     after = View(g, pos)
     classes = classify_comments(g, before, scope)
     cross |= {kk for (e, ks) in lay.edge_rewrites if (e.src in dead) != (e.dst in dead) for kk in ks}
@@ -4241,7 +4934,8 @@ def main(argv=None):
                                                    "new" if not c.get("key") else "changed", c["topic"],
                                                    "%s (%s)" % (color_hex(c["color"]), c["color_src"])))
     reroutes = {(e.src, e.spin, e.dst, e.dpin): ks for (e, ks) in lay.edge_rewrites}
-    issues_after = analyze(g, after, scope, comments, check_external=ext, classes=classes, reroutes=reroutes)
+    issues_after = analyze(g, after, scope, comments, check_external=ext, classes=classes, reroutes=reroutes,
+                           drop_knots=args.drop_knots)
     # a wire the router already reported (with its advice) is not reported a second time by analyze
     advised = {frozenset(it[3]) for it in lay.notes if it[1] == "wire_cross"}
     seen, uniq = set(), []
@@ -4254,10 +4948,10 @@ def main(argv=None):
             uniq.append(it)
     issues_after = uniq
 
-    print("scope: %d node(s), %d new reroute(s), %d getter copy(ies), %d comment(s) new or changed, %d block(s) "
-          "moved by packing; blueprint=%s graph=%s"
-          % (len(scope), len(lay.new_knots), len(copies), len([c for c in comments if comment_changed(g, c)]),
-                                     len(lay.packed), g.blueprint or "?", g.graph_name or "?"))
+    print("scope: %d node(s), %d new reroute(s), %d reroute(s) deleted on short wires, %d getter copy(ies), "
+          "%d comment(s) new or changed, %d block(s) moved by packing; blueprint=%s graph=%s"
+          % (len(scope), len(lay.new_knots), len(gone), len(copies), len([c for c in comments if comment_changed(g, c)]),
+             len(lay.packed), g.blueprint or "?", g.graph_name or "?"))
     print_issues("before", issues_before, 12)
     print_issues("after ", issues_after)
 
@@ -4277,9 +4971,10 @@ def main(argv=None):
             json.dump(plan, f, ensure_ascii=False, indent=1)
         nnew = sum(1 for c in plan["comments"] if not c["id"])
         print("plan: %d move(s), %d new comment(s), %d comment(s) to change, %d new reroute(s) on %d wire(s), "
-              "%d getter copy(ies) -> %s"
+              "%d reroute(s) to delete on %d short wire(s), %d getter copy(ies) -> %s"
               % (len(plan["moves"]), nnew, len(plan["comments"]) - nnew,
-                 sum(len(w["knots"]) for w in plan["knots"]), len(plan["knots"]), len(plan["copies"]), args.plan))
+                 sum(len(w["knots"]) for w in plan["knots"]), len(plan["knots"]),
+                 sum(len(w["knots"]) for w in plan["unknots"]), len(plan["unknots"]), len(plan["copies"]), args.plan))
     if args.report:
         rep = {"blueprint": g.blueprint, "graph": g.graph_name, "scope": len(scope),
                "summary_before": summarize(issues_before), "summary_after": summarize(issues_after),
@@ -4290,11 +4985,6 @@ def main(argv=None):
                "comments": [{k: v for k, v in c.items() if k != "members"} for c in comments]}
         with open(args.report, "w", encoding="utf-8") as f:
             json.dump(rep, f, ensure_ascii=False, indent=1)
-    if args.svg_before:
-        with open(args.svg_before, "w", encoding="utf-8") as f:
-            f.write(render_svg(g, before, [k for k in scope if not k.startswith("K2Node_Knot_KS")
-                                           and not getattr(g.nodes[k], "copy_of", None)], [],
-                               issues_before, "before"))
     if args.svg:
         with open(args.svg, "w", encoding="utf-8") as f:
             f.write(render_svg(g, after, scope, comments, issues_after, "after", reroutes))

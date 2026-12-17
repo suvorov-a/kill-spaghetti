@@ -1,0 +1,13 @@
+schema_version: "1.1"
+name: param-far-copy
+expected_outcome: |
+  plan.json for function ApplyBoost(bEnabled) is written from the whole-graph export (the editor is not
+  touched). The argument bEnabled reached Control Booster.Active over two old reroute nodes and Finish Effect.Active and
+  Notify over a long wire. The plan gives each of those two calls its own local getter of the argument (a
+  K2Node_VariableGet with MemberScope "ApplyBoost" and MemberName "bEnabled") standing 32 px left of the call
+  - Control Booster gets one, Finish Effect gets one that feeds both its pins - and deletes the two old reroute nodes.
+  The near wire Entry.bEnabled -> Branch.Condition stays direct, with no copy and no reroute. Every logical wire stays.
+  The answer says that the argument copies replace long wires and reroutes, that nothing else was removed, and that
+  applying the plan to the editor was not checked.
+context:
+  scaffold_script: place-files.sh
